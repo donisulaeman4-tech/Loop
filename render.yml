@@ -1,0 +1,157 @@
+name: render-hujan
+run-name: "Render ${{ inputs.name }} (${{ inputs.hours }} jam)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      input:
+        description: "Path klip video di repo, contoh: input/hujan.mp4"
+        required: true
+        default: "input/rain.mp4"
+      audio:
+        description: "Path file suara terpisah (opsional, kosongkan = pakai suara dari video)"
+        required: false
+        default: ""
+      hours:
+        description: "Durasi hasil (jam)"
+        required: true
+        default: "8"
+      fps:
+        description: "FPS (24, 25, 30, 50, 60)"
+        required: true
+        default: "30"
+      size:
+        description: "Resolusi: auto (maks 1080p) atau WxH, contoh 1920x1080"
+        required: true
+        default: "auto"
+      layers:
+        description: "Jumlah lapisan anti-ulang (1-3)"
+        required: true
+        default: "3"
+      blend:
+        description: "Cara tumpuk lapisan: lighten, darken, atau average"
+        required: true
+        default: "lighten"
+      crf:
+        description: "Kualitas x264 (lebih kecil = lebih bagus; 22-28 wajar)"
+        required: true
+        default: "24"
+      maxrate:
+        description: "Batas bitrate video (kbps); mempengaruhi ukuran file"
+        required: true
+        default: "2500"
+      part_minutes:
+        description: "Panjang tiap bagian yang dirender paralel (menit)"
+        required: true
+        default: "60"
+      name:
+        description: "Nama file hasil (huruf/angka/-/_)"
+        required: true
+        default: "hujan"
+
+permissions:
+  contents: write
+
+env:
+  IN_INPUT: ${{ inputs.input }}
+  IN_AUDIO: ${{ inputs.audio }}
+  IN_HOURS: ${{ inputs.hours }}
+  IN_FPS: ${{ inputs.fps }}
+  IN_SIZE: ${{ inputs.size }}
+  IN_LAYERS: ${{ inputs.layers }}
+  IN_BLEND: ${{ inputs.blend }}
+  IN_CRF: ${{ inputs.crf }}
+  IN_MAXRATE: ${{ inputs.maxrate }}
+  IN_PART_MIN: ${{ inputs.part_minutes }}
+  IN_NAME: ${{ inputs.name }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      parts: ${{ steps.p.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          parts=$(python3 render.py plan --input "$IN_INPUT" --hours "$IN_HOURS" --fps "$IN_FPS" --part-minutes "$IN_PART_MIN" --name "$IN_NAME" --layers "$IN_LAYERS")
+          echo "parts=$parts" >> "$GITHUB_OUTPUT"
+
+  video:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pasang ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Render bagian ${{ matrix.part }}
+        run: |
+          python3 render.py part --index "${{ matrix.part }}" \
+            --input "$IN_INPUT" --hours "$IN_HOURS" --fps "$IN_FPS" --size "$IN_SIZE" \
+            --layers "$IN_LAYERS" --blend "$IN_BLEND" --crf "$IN_CRF" --maxrate "$IN_MAXRATE" \
+            --part-minutes "$IN_PART_MIN" --name "$IN_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: out/parts/part_*.mp4
+          retention-days: 1
+          compression-level: 0
+
+  audio:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pasang ffmpeg dan numpy
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install --quiet numpy || sudo apt-get install -y -qq python3-numpy
+      - name: Buat suara acak tanpa pola
+        run: |
+          python3 render.py audio --input "$IN_INPUT" --audio "$IN_AUDIO" \
+            --hours "$IN_HOURS" --fps "$IN_FPS" --part-minutes "$IN_PART_MIN" --name "$IN_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: out/audio.m4a
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
+
+  join:
+    needs: [plan, video, audio]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pasang ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: out/parts
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: audio
+          path: out
+      - name: Gabungkan video dan suara
+        run: |
+          python3 render.py join --input "$IN_INPUT" --hours "$IN_HOURS" --fps "$IN_FPS" \
+            --part-minutes "$IN_PART_MIN" --name "$IN_NAME" --layers "$IN_LAYERS"
+          ls -la out/final
+      - name: Terbitkan ke Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="hasil-${{ github.run_id }}"
+          notes="Hasil render ${IN_NAME} (${IN_HOURS} jam). Jika file terbagi jadi beberapa bagian (.part-001, .part-002, ...), unduh semuanya lalu gabungkan: Windows: copy /b ${IN_NAME}.mp4.part-* ${IN_NAME}.mp4  |  Mac/Linux: cat ${IN_NAME}.mp4.part-* > ${IN_NAME}.mp4"
+          gh release create "$tag" out/final/* --title "${IN_NAME} ${IN_HOURS} jam" --notes "$notes"
